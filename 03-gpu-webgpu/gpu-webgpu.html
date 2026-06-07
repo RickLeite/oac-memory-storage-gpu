@@ -1,0 +1,390 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Multiplicação de matrizes CPU vs GPU (WebGPU)</title>
+<style>
+  :root { color-scheme: light dark; }
+  * { box-sizing: border-box; }
+  body {
+    font-family: system-ui, -apple-system, Segoe UI, Roboto, sans-serif;
+    max-width: 900px; margin: 0 auto; padding: 24px 18px 64px;
+    line-height: 1.5;
+  }
+  h1 { font-size: 1.4rem; margin-bottom: 4px; }
+  h2 { font-size: 1.1rem; margin-top: 28px; }
+  .sub { color: #666; margin-top: 0; }
+  button {
+    font-size: 1rem; padding: 12px 22px; border-radius: 10px; cursor: pointer;
+    border: 1px solid #2b6cb0; background: #2b6cb0; color: #fff; font-weight: 600;
+  }
+  button:disabled { opacity: .5; cursor: not-allowed; }
+  button.secondary { background: transparent; color: #2b6cb0; }
+  .row { display: flex; gap: 10px; flex-wrap: wrap; align-items: center; margin: 16px 0; }
+  #status { font-weight: 600; margin: 14px 0; min-height: 1.4em; }
+  table { border-collapse: collapse; width: 100%; margin-top: 12px; font-variant-numeric: tabular-nums; }
+  th, td { border: 1px solid #cbd5e0; padding: 8px 10px; text-align: right; }
+  th:first-child, td:first-child { text-align: left; }
+  thead th { background: #edf2f7; color: #1a202c; }
+  .win { font-weight: 700; }
+  pre {
+    background: #f5f5f5; color: #1a202c; padding: 14px; border-radius: 10px;
+    overflow-x: auto; white-space: pre-wrap; font-size: .9rem;
+  }
+  .box { border: 1px solid #cbd5e0; border-radius: 10px; padding: 14px 16px; margin-top: 12px; }
+  .err { color: #c53030; font-weight: 600; }
+  .ok  { color: #2f855a; }
+  label.field { display: block; margin: 8px 0; font-size: .95rem; }
+  label.field input { font-size: 1rem; padding: 7px 10px; width: 100%; max-width: 360px;
+    border: 1px solid #cbd5e0; border-radius: 8px; }
+  .hint { color: #666; font-size: .88rem; }
+  code { background: #f0f0f0; padding: 1px 5px; border-radius: 4px; }
+</style>
+</head>
+<body>
+
+<h1>Multiplicação de matrizes: CPU vs GPU (WebGPU)</h1>
+
+<div class="box">
+  <strong>Como usar (um passo):</strong>
+  <ol style="margin:8px 0 0 18px; padding:0;">
+    <li>Clique em <strong>Rodar benchmark</strong> e aguarde (~10–60 s).</li>
+    <li>Clique em <strong>Baixar dados</strong> — saem o CSV dos resultados e a identificação do navegador.</li>
+  </ol>
+  <p class="hint" style="margin-top:10px;">
+    Precisa de Chrome/Edge 113+ (ou outro navegador com WebGPU). Se não rodar, veja "Solução de problemas" no fim da página.
+  </p>
+</div>
+
+<div class="row">
+  <button id="run">Rodar benchmark</button>
+  <button id="download" class="secondary" disabled>Baixar dados</button>
+</div>
+
+<div id="status">Aguardando…</div>
+
+<h2>1. Suporte a WebGPU</h2>
+<div id="support" class="box">Ainda não verificado. Clique em "Rodar benchmark".</div>
+
+<h2>2. Resultados (CPU vs GPU)</h2>
+<div id="results">Sem resultados ainda.</div>
+
+<h2>Solução de problemas</h2>
+<ul>
+  <li><strong>"WebGPU não disponível":</strong> atualize o Chrome/Edge para 113+, ou habilite <code>chrome://flags/#enable-unsafe-webgpu</code>. No Linux, pode ser preciso iniciar com <code>--enable-features=Vulkan</code>.</li>
+  <li><strong>GPU deu tempo absurdamente baixo (ex.: 0,1 ms para 1024×1024):</strong> isso indica que o cronômetro parou antes da GPU terminar. Este código já chama <code>await device.queue.onSubmittedWorkDone()</code> antes de parar o relógio, então não deve acontecer.</li>
+  <li><strong>Página "travou" alguns segundos:</strong> normal — a versão CPU (JavaScript puro) de 1024×1024 faz ~1 bilhão de multiplicações e bloqueia a aba enquanto roda.</li>
+</ul>
+
+<!-- ================= LÓGICA ================= -->
+<script type="module">
+const SIZES = [128, 512, 1024];   // tamanhos N (matrizes N×N) exigidos
+const TILE  = 8;                  // workgroup_size(8,8) — igual ao tutorial do Chrome
+
+const $ = (id) => document.getElementById(id);
+const statusEl  = $("status");
+const supportEl = $("support");
+const resultsEl = $("results");
+const runBtn    = $("run");
+const dlBtn     = $("download");
+
+let ENTREGA = null;  // guarda tudo o que será baixado
+
+function setStatus(msg, cls = "") {
+  statusEl.className = cls;
+  statusEl.textContent = msg;
+}
+
+// ---------- matriz aleatória no formato do tutorial: [linhas, colunas, ...dados] ----------
+function makeMatrix(rows, cols) {
+  const m = new Float32Array(2 + rows * cols);
+  m[0] = rows; m[1] = cols;
+  for (let i = 2; i < m.length; i++) m[i] = Math.random();
+  return m;
+}
+
+// ---------- versão CPU: JavaScript puro (mesma representação do tutorial) ----------
+function multiplyCPU(a, b) {
+  const aRows = a[0], aCols = a[1];
+  const bRows = b[0], bCols = b[1];
+  if (aCols !== bRows) throw new Error("dimensões incompatíveis");
+  const out = new Float32Array(2 + aRows * bCols);
+  out[0] = aRows; out[1] = bCols;
+  for (let r = 0; r < aRows; r++) {
+    for (let c = 0; c < bCols; c++) {
+      let sum = 0;
+      for (let k = 0; k < aCols; k++) {
+        sum += a[2 + r * aCols + k] * b[2 + k * bCols + c];
+      }
+      out[2 + r * bCols + c] = sum;
+    }
+  }
+  return out;
+}
+
+// ---------- WGSL: mesmo shader do tutorial do Chrome (Get started with GPU Compute) ----------
+const WGSL = `
+struct Matrix {
+  size : vec2f,
+  numbers : array<f32>,
+}
+@group(0) @binding(0) var<storage, read>       firstMatrix  : Matrix;
+@group(0) @binding(1) var<storage, read>       secondMatrix : Matrix;
+@group(0) @binding(2) var<storage, read_write> resultMatrix : Matrix;
+
+@compute @workgroup_size(${TILE}, ${TILE})
+fn main(@builtin(global_invocation_id) gid : vec3u) {
+  if (gid.x >= u32(firstMatrix.size.x) || gid.y >= u32(secondMatrix.size.y)) {
+    return;
+  }
+  resultMatrix.size = vec2(firstMatrix.size.x, secondMatrix.size.y);
+  let resultCell = vec2(gid.x, gid.y);
+  var result = 0.0;
+  for (var i = 0u; i < u32(firstMatrix.size.y); i = i + 1u) {
+    let a = i + resultCell.x * u32(firstMatrix.size.y);
+    let b = resultCell.y + i * u32(secondMatrix.size.y);
+    result = result + firstMatrix.numbers[a] * secondMatrix.numbers[b];
+  }
+  let index = resultCell.y + resultCell.x * u32(secondMatrix.size.y);
+  resultMatrix.numbers[index] = result;
+}`;
+
+// ---------- prepara device + pipeline uma vez (reusados nos 3 tamanhos) ----------
+async function initGPU() {
+  if (!("gpu" in navigator)) throw new Error("navigator.gpu ausente — navegador sem WebGPU");
+  const adapter = await navigator.gpu.requestAdapter();
+  if (!adapter) throw new Error("requestAdapter() retornou null — WebGPU indisponível nesta máquina");
+  const device = await adapter.requestDevice();
+  const module = device.createShaderModule({ code: WGSL });
+  const pipeline = device.createComputePipeline({
+    layout: "auto",
+    compute: { module, entryPoint: "main" },
+  });
+  // informações do adaptador (quando o navegador expõe)
+  let info = {};
+  try { info = (await adapter.requestAdapterInfo?.()) || adapter.info || {}; } catch {}
+  return { adapter, device, pipeline, info };
+}
+
+// ---------- versão GPU: multiplica A·B e devolve o tempo medido (ms) ----------
+async function multiplyGPU(device, pipeline, a, b) {
+  const aRows = a[0], bCols = b[1];
+
+  // buffers de entrada (storage)
+  const bufA = device.createBuffer({ mappedAtCreation: true, size: a.byteLength, usage: GPUBufferUsage.STORAGE });
+  new Float32Array(bufA.getMappedRange()).set(a); bufA.unmap();
+
+  const bufB = device.createBuffer({ mappedAtCreation: true, size: b.byteLength, usage: GPUBufferUsage.STORAGE });
+  new Float32Array(bufB.getMappedRange()).set(b); bufB.unmap();
+
+  // buffer de resultado (storage + copy_src para depois ler)
+  const resultSize = Float32Array.BYTES_PER_ELEMENT * (2 + aRows * bCols);
+  const bufR = device.createBuffer({
+    size: resultSize,
+    usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC,
+  });
+
+  const bindGroup = device.createBindGroup({
+    layout: pipeline.getBindGroupLayout(0),
+    entries: [
+      { binding: 0, resource: { buffer: bufA } },
+      { binding: 1, resource: { buffer: bufB } },
+      { binding: 2, resource: { buffer: bufR } },
+    ],
+  });
+
+  // buffer mapeável para leitura do resultado
+  const bufRead = device.createBuffer({
+    size: resultSize,
+    usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ,
+  });
+
+  // ---- cronômetro: começa aqui ----
+  const t0 = performance.now();
+
+  const enc = device.createCommandEncoder();
+  const pass = enc.beginComputePass();
+  pass.setPipeline(pipeline);
+  pass.setBindGroup(0, bindGroup);
+  pass.dispatchWorkgroups(Math.ceil(aRows / TILE), Math.ceil(bCols / TILE));
+  pass.end();
+  enc.copyBufferToBuffer(bufR, 0, bufRead, 0, resultSize);
+  device.queue.submit([enc.finish()]);
+
+  // ESSENCIAL: esperar a GPU terminar de verdade antes de parar o relógio
+  await device.queue.onSubmittedWorkDone();
+
+  const t1 = performance.now();
+  // ---- cronômetro: para aqui ----
+
+  // lê o resultado só para validar (fora da medição)
+  await bufRead.mapAsync(GPUMapMode.READ);
+  const out = new Float32Array(bufRead.getMappedRange().slice(0));
+  bufRead.unmap();
+
+  bufA.destroy(); bufB.destroy(); bufR.destroy(); bufRead.destroy();
+  return { ms: t1 - t0, out };
+}
+
+// média de algumas repetições, descartando a 1ª (aquecimento)
+async function timeGPU(device, pipeline, a, b, reps = 3) {
+  let best = Infinity, sample = null;
+  for (let i = 0; i < reps + 1; i++) {
+    const { ms, out } = await multiplyGPU(device, pipeline, a, b);
+    if (i === 0) continue;          // descarta warm-up
+    if (ms < best) best = ms;
+    sample = out;
+  }
+  return { ms: best, out: sample };
+}
+
+function timeCPU(a, b) {
+  const t0 = performance.now();
+  const out = multiplyCPU(a, b);
+  const t1 = performance.now();
+  return { ms: t1 - t0, out };
+}
+
+// confere que CPU e GPU chegaram (aproximadamente) ao mesmo resultado
+function sameResult(x, y) {
+  if (!x || !y || x.length !== y.length) return false;
+  let maxDiff = 0;
+  for (let i = 2; i < x.length; i++) maxDiff = Math.max(maxDiff, Math.abs(x[i] - y[i]));
+  return maxDiff < 1e-2;            // tolerância p/ float32 acumulado
+}
+
+// ---------- detecção da máquina pelo navegador (complementa identificacao.txt) ----------
+function browserMachineInfo(adapterInfo) {
+  const lines = [];
+  lines.push("IDENTIFICACAO VIA NAVEGADOR (complementa o identificacao.txt do terminal)");
+  lines.push("=".repeat(72));
+  lines.push("Data............: " + new Date().toString());
+  lines.push("User-Agent......: " + navigator.userAgent);
+  lines.push("Plataforma......: " + (navigator.platform || "?"));
+  lines.push("Nucleos logicos.: " + (navigator.hardwareConcurrency || "?"));
+  if (navigator.deviceMemory) lines.push("RAM (aprox.)....: >= " + navigator.deviceMemory + " GB");
+  lines.push("");
+  lines.push("----- GPU (via WebGPU adapter) -----");
+  const i = adapterInfo || {};
+  lines.push("Vendor..........: " + (i.vendor || "(nao exposto pelo navegador)"));
+  lines.push("Architecture....: " + (i.architecture || "(nao exposto)"));
+  lines.push("Device..........: " + (i.device || "(nao exposto)"));
+  lines.push("Description.....: " + (i.description || "(nao exposto)"));
+  lines.push("");
+  lines.push("OBS: por privacidade, o Chrome costuma mascarar o modelo exato da GPU aqui.");
+  lines.push("     O modelo real sai no identificacao.txt (lspci / nvidia-smi no terminal).");
+  return lines.join("\n");
+}
+
+// ---------- tabela de resultados na tela ----------
+function renderTable(rows) {
+  const head = `<table><thead><tr>
+    <th>Tamanho (N×N)</th><th>CPU (ms)</th><th>GPU (ms)</th>
+    <th>Speedup (CPU/GPU)</th><th>Quem venceu</th></tr></thead><tbody>`;
+  const body = rows.map(r => {
+    const win = r.speedup >= 1 ? "GPU" : "CPU";
+    return `<tr>
+      <td>${r.n}×${r.n}</td>
+      <td>${r.cpu.toFixed(2)}</td>
+      <td>${r.gpu.toFixed(2)}</td>
+      <td class="${r.speedup >= 1 ? 'win' : ''}">${r.speedup.toFixed(2)}×</td>
+      <td class="${r.speedup >= 1 ? 'win' : ''}">${win}</td>
+    </tr>`;
+  }).join("");
+  resultsEl.innerHTML = head + body + "</tbody></table>";
+}
+
+// ---------- orquestração ----------
+async function run() {
+  runBtn.disabled = true; dlBtn.disabled = true;
+  resultsEl.textContent = "Rodando…";
+
+  let gpu;
+  try {
+    setStatus("Inicializando WebGPU…");
+    gpu = await initGPU();
+    supportEl.innerHTML =
+      `<span class="ok">✔ WebGPU disponível.</span> ` +
+      `Adaptador: vendor=<code>${gpu.info.vendor || "?"}</code>, ` +
+      `arch=<code>${gpu.info.architecture || "?"}</code>, ` +
+      `device=<code>${gpu.info.device || "?"}</code>.`;
+  } catch (e) {
+    supportEl.innerHTML = `<span class="err">✗ ${e.message}</span><br>` +
+      `Veja "Solução de problemas" abaixo (precisa de Chrome/Edge 113+ com WebGPU).`;
+    setStatus("Falhou ao iniciar a GPU.", "err");
+    runBtn.disabled = false;
+    return;
+  }
+
+  const rows = [];
+  try {
+    for (const n of SIZES) {
+      setStatus(`Matriz ${n}×${n}: rodando CPU (JavaScript)…`);
+      await new Promise(r => setTimeout(r, 30)); // deixa a UI repintar
+      const A = makeMatrix(n, n);
+      const B = makeMatrix(n, n);
+      const cpu = timeCPU(A, B);
+
+      setStatus(`Matriz ${n}×${n}: rodando GPU (compute shader)…`);
+      const g = await timeGPU(gpu.device, gpu.pipeline, A, B);
+
+      const ok = sameResult(cpu.out, g.out);
+      const speedup = cpu.ms / g.ms;
+      rows.push({ n, cpu: cpu.ms, gpu: g.ms, speedup, ok });
+      renderTable(rows);
+    }
+  } catch (e) {
+    setStatus("Erro durante o benchmark: " + e.message, "err");
+    runBtn.disabled = false;
+    return;
+  }
+
+  const machineInfo = browserMachineInfo(gpu.info);
+
+  // CSV dos resultados (entra no relatorio)
+  const csv = ["tamanho,cpu_ms,gpu_ms,speedup",
+    ...rows.map(r => `${r.n},${r.cpu.toFixed(3)},${r.gpu.toFixed(3)},${r.speedup.toFixed(3)}`)
+  ].join("\n");
+
+  ENTREGA = { rows, machineInfo, csv };
+  dlBtn.disabled = false;
+
+  const allOk = rows.every(r => r.ok);
+  setStatus(`Concluído. ${allOk ? "CPU e GPU bateram o resultado ✔" : "Atenção: resultados divergiram (revise)."} ` +
+            `Agora clique em "Baixar dados".`, allOk ? "ok" : "err");
+  runBtn.disabled = false;
+}
+
+// ---------- download da entrega (sem libs externas: gera os arquivos um a um) ----------
+function saveFile(name, text) {
+  const blob = new Blob([text], { type: "text/plain;charset=utf-8" });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement("a");
+  a.href = url; a.download = name;
+  document.body.appendChild(a); a.click(); a.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 1500);
+}
+
+function downloadEntrega() {
+  if (!ENTREGA) return;
+  saveFile("resultado.csv", ENTREGA.csv);
+  saveFile("identificacao_navegador.txt", ENTREGA.machineInfo);
+  setStatus("Arquivos baixados: resultado.csv, identificacao_navegador.txt. " +
+            "Junte com identificacao.txt e o relatorio na pasta de entrega.", "ok");
+}
+
+runBtn.addEventListener("click", run);
+dlBtn.addEventListener("click", downloadEntrega);
+
+// verificação rápida de suporte ao carregar
+if (!("gpu" in navigator)) {
+  supportEl.innerHTML = `<span class="err">✗ navigator.gpu não existe neste navegador.</span> ` +
+    `Use Chrome/Edge 113+ ou habilite WebGPU. (Você ainda pode rodar — o erro detalhado aparece ao clicar.)`;
+} else {
+  supportEl.innerHTML = `<span class="ok">navigator.gpu encontrado.</span> Clique em "Rodar benchmark" para testar o adaptador e medir.`;
+}
+</script>
+
+</body>
+</html>

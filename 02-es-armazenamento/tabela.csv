@@ -1,0 +1,3 @@
+cenario,bandwidth_MBps,bandwidth_MiBps,IOPS,latencia_media_us
+seqread_1M,40039.97,38185.09,38185.09,25.86
+randread_4k,2683.00,2558.71,655029.15,48.60
